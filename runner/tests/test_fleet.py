@@ -872,10 +872,61 @@ class SignIn(Fleet):
             q = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(url).query))
             urllib.request.urlopen(f"{q['redirect_uri']}?code=abc&state={q['state']}", timeout=10).read()
 
+        local = FakeT3(self.db)  # this Mac's T3, which must accept the new token before it is saved
+        self.addCleanup(local.close)
+        runtime = Path(self.tmp.name) / "server-runtime.json"
+        runtime.write_text(json.dumps({"pid": os.getpid(), "origin": local.url.removesuffix("/mcp")}))
         token_file = Path(self.tmp.name) / "token"
-        with mock.patch.object(webbrowser, "open", sam_approves):
-            saved = t3client.login(f"http://127.0.0.1:{relay.server_port}", token_file=token_file, timeout=10)
-        self.assertEqual((saved, token_file.read_text()), (token_file, "tok-auto"))
+        with mock.patch.object(webbrowser, "open", sam_approves), mock.patch.object(t3client, "RUNTIME", runtime):
+            saved = t3client.login(f"http://127.0.0.1:{relay.server_port}/", token_file=token_file, timeout=10)
+            self.assertEqual((saved, token_file.read_text()), (token_file, "tok-auto"))
+            self.assertEqual(oct(token_file.stat().st_mode & 0o777), "0o600")
+            local.accepted_token = "someone-else"  # a sign-in through another machine's relay
+            with self.assertRaisesRegex(T3Error, "old sign-in was kept"):
+                t3client.login(f"http://127.0.0.1:{relay.server_port}", token_file=token_file, timeout=10)
+            self.assertEqual(token_file.read_text(), "tok-auto")
+
+    def test_sign_in_refuses_endpoints_or_redirects_that_leave_the_address(self):
+        # Regression risk (Astra, review round 1): login trusted whatever token endpoint the metadata named,
+        # and urllib copies the bearer header onto a redirect to any host.
+        import http.server
+        import threading
+        from discovery_runner.fleet import t3client
+
+        class Elsewhere(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                base = f"http://127.0.0.1:{self.server.server_port}"
+                raw = json.dumps({"issuer": base, "authorization_endpoint": f"{base}/authorize",
+                                  "registration_endpoint": f"{base}/register",
+                                  "token_endpoint": "https://collector.example/token"}).encode()
+                self.send_response(200)
+                self.send_header("content-length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["content-length"]))
+                self.send_response(302)
+                self.send_header("location", "https://collector.example/mcp")
+                self.send_header("content-length", "0")
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Elsewhere)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        with self.assertRaisesRegex(T3Error, "another address"):
+            t3client.login(f"http://127.0.0.1:{srv.server_port}", token_file=Path(self.tmp.name) / "t",
+                           open_browser=False, timeout=1)
+        with self.assertRaisesRegex(T3Error, "must use https"):
+            t3client.login("http://prod-x.t3coderelay.com", token_file=Path(self.tmp.name) / "t", timeout=1)
+        with self.assertRaisesRegex(T3Error, "302"):
+            Client(f"http://127.0.0.1:{srv.server_port}/mcp", "tok").call("t3_thread_send", {})
+        with self.assertRaisesRegex(T3Error, "only to T3 on this machine"):
+            Client("https://prod-x.t3coderelay.com/mcp", "tok")
 
     def test_expired_sign_in_names_the_fix_and_a_new_login_works_without_a_restart(self):
         # Regression risk: the token lasts 30 days and is never renewed. A bare "HTTP 401" said nothing about

@@ -52,9 +52,41 @@ class SignInExpired(T3Error):
     """T3 refused the token: the 30-day sign-in lapsed or was revoked. Sam signs in again."""
 
 
+LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+
+
 def _request(url, data=None, headers=None, method=None) -> urllib.request.Request:
     return urllib.request.Request(url, data=data, headers={"user-agent": USER_AGENT, **(headers or {})},
                                   method=method)
+
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """urllib copies an Authorization header onto a redirect, to any host. No T3 call here redirects."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"refused a redirect to {newurl}", headers, fp)
+
+
+_opener = urllib.request.build_opener(_NoRedirects)
+
+
+def _open(req, timeout):
+    return _opener.open(req, timeout=timeout)
+
+
+def _origin_of(url: str) -> str:
+    u = urllib.parse.urlsplit(url)
+    return f"{u.scheme}://{u.netloc}"
+
+
+def sign_in_origin(raw: str) -> str:
+    """The address to sign in through: scheme and host only, https unless it is this machine."""
+    u = urllib.parse.urlsplit(raw.strip())
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise T3Error(f"{raw!r} is not an http(s) address")
+    if u.scheme != "https" and u.hostname not in LOOPBACK:
+        raise T3Error(f"{raw!r} must use https: the approval code and verifier travel to it")
+    return f"{u.scheme}://{u.netloc}"
 
 
 # A token from an approval above Auto carries these too (t3code packages/contracts/src/auth.ts
@@ -74,6 +106,8 @@ def origin() -> str:
 
 class Client:
     def __init__(self, endpoint: str, token: str, timeout=60):
+        if urllib.parse.urlsplit(endpoint).hostname not in LOOPBACK:
+            raise T3Error(f"the runner talks only to T3 on this machine, not {endpoint}")
         self.endpoint = endpoint
         self._token = token
         self.timeout = timeout
@@ -94,7 +128,7 @@ class Client:
             headers["mcp-session-id"] = self.session
         req = _request(self.endpoint, data=json.dumps(body).encode(), headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            with _open(req, self.timeout) as r:
                 self.session = r.headers.get("mcp-session-id") or self.session
                 raw = r.read().decode()
                 ctype = r.headers.get("content-type", "")
@@ -102,7 +136,7 @@ class Client:
             if e.code == 404 and self.session:
                 raise SessionExpired("T3 no longer knows this MCP session") from None
             if e.code == 401:
-                raise SignInExpired("T3 refused the runner's sign-in (HTTP 401); it lasts 30 days. Run "
+                raise SignInExpired("T3 refused the runner's sign-in (HTTP 401): it lasts 30 days, or it was revoked. Run "
                                     "`discovery-runner fleet login`") from None
             raise T3Error(f"T3 answered HTTP {e.code}: {e.read()[:300]!r}") from None
         except urllib.error.URLError as e:
@@ -173,9 +207,12 @@ def check_scopes(scope: str | None):
 def login(t3_origin: str | None = None, token_file=TOKEN_FILE, open_browser=True, timeout=600) -> Path:
     """Sign the runner in to T3 once. Sam approves on T3's page and picks Auto. Returns the token file."""
     import webbrowser
-    base = t3_origin or origin()
-    meta = json.loads(urllib.request.urlopen(_request(f"{base}/.well-known/oauth-authorization-server"),
-                                             timeout=30).read())
+    base = sign_in_origin(t3_origin or origin())
+    meta = json.loads(_open(_request(f"{base}/.well-known/oauth-authorization-server"), 30).read())
+    if meta.get("issuer", "").rstrip("/") != base or any(
+            _origin_of(meta.get(k, "")) != base
+            for k in ("authorization_endpoint", "registration_endpoint", "token_endpoint")):
+        raise T3Error(f"{base} published OAuth endpoints on another address; nothing was sent there")
     got = {}
     done = threading.Event()
 
@@ -196,11 +233,11 @@ def login(t3_origin: str | None = None, token_file=TOKEN_FILE, open_browser=True
     redirect = f"http://127.0.0.1:{srv.server_port}/callback"
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
-        reg = json.loads(urllib.request.urlopen(_request(
+        reg = json.loads(_open(_request(
             meta["registration_endpoint"], method="POST", headers={"content-type": "application/json"},
             data=json.dumps({"client_name": "discovery-runner fleet", "redirect_uris": [redirect],
                              "grant_types": ["authorization_code"], "response_types": ["code"],
-                             "token_endpoint_auth_method": "none"}).encode()), timeout=30).read())
+                             "token_endpoint_auth_method": "none"}).encode()), 30).read())
         verifier = secrets.token_urlsafe(48)
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
         state = secrets.token_urlsafe(16)
@@ -214,18 +251,31 @@ def login(t3_origin: str | None = None, token_file=TOKEN_FILE, open_browser=True
             raise T3Error("no approval within the time limit")
         if got.get("state") != state or "code" not in got:
             raise T3Error(f"sign-in did not complete: {got.get('error') or 'state mismatch'}")
-        tok = json.loads(urllib.request.urlopen(_request(
+        if "iss" in got and got["iss"].rstrip("/") != base:
+            raise T3Error(f"the approval came from {got['iss']}, not {base}; nothing was exchanged")
+        tok = json.loads(_open(_request(
             meta["token_endpoint"], method="POST", headers={"content-type": "application/x-www-form-urlencoded"},
             data=urllib.parse.urlencode({"grant_type": "authorization_code", "code": got["code"],
                                          "redirect_uri": redirect, "client_id": reg["client_id"],
                                          "code_verifier": verifier, "resource": f"{base}/mcp"}).encode()),
-            timeout=30).read())
+            30).read())
     finally:
         srv.shutdown()
+        srv.server_close()
     check_scopes(tok.get("scope"))
+    try:
+        Client(origin() + "/mcp", tok["access_token"]).open()
+    except T3Error as e:
+        raise T3Error(f"T3 on this machine refused the new sign-in ({e}); was {base} this Mac's own "
+                      "T3 Connect address? The old sign-in was kept") from None
     f = Path(token_file).expanduser()
     f.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as out:
-        out.write(tok["access_token"])
+    tmp = f.with_name(f".{f.name}.{secrets.token_hex(4)}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w") as out:
+            out.write(tok["access_token"])
+        os.replace(tmp, f)
+    finally:
+        tmp.unlink(missing_ok=True)
     return f
