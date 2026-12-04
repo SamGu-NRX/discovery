@@ -471,6 +471,19 @@ class Envelopes(Fleet):
             launcher.launch(self.env(), approved_by_go=True, routes=self.routes)
         self.assertEqual(config.used("fleet_launches"), 0)
 
+    def test_expired_sign_in_during_launch_keeps_sams_go(self):
+        # Regression (Neon, review round 1): launch() turned SignInExpired into a refusal, so run_drafts told
+        # Sam "not launched" and could drop his approval instead of retrying after he signed in again.
+        from discovery_runner.fleet.t3client import SignInExpired
+        t3 = FakeT3(self.db)
+        self.addCleanup(t3.close)
+        t3.accepted_token = "fresh"
+        launcher = Launcher(self.con, client_factory=lambda: Client(t3.url, "expired"), mode="full",
+                            lim={**__import__("discovery_runner.fleet.launcher", fromlist=["LIMITS"]).LIMITS,
+                                 "disk_floor_gb": 0}, log=lambda m: None)
+        with self.assertRaises(SignInExpired):
+            launcher.launch(self.env(), approved_by_go=True, routes=self.routes)
+
     def test_cards_mode_refuses_every_launch(self):
         launcher = self.launcher([])
         launcher.mode = "cards"

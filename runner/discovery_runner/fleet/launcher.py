@@ -277,7 +277,7 @@ class Launcher:
         ask = "\n".join(e["text"] for e in env.ask_verbatim)
         try:
             return self.write("launch", key, "t3_thread_launch", args, project_id=project_id, ask=ask)
-        except T3Unreachable:
-            raise
+        except (T3Unreachable, SignInExpired):
+            raise  # not a refusal: Sam's "go" stays and the launch is retried once T3 answers or he signs in
         except T3Error as e:  # T3's own refusal, reported to Sam like the envelope's
             raise envelope.Refused({"t3": str(e)[:300]}) from None
