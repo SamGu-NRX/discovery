@@ -4,7 +4,11 @@ Only launcher.py may import this module (tests/test_fleet.py checks every import
 
 The token comes from T3's own OAuth flow for outside agents (t3code docs/user/outside-agents.md): register a
 client, open T3's approval page with PKCE, and exchange the code. Sam approves at Auto in that page; the
-token is saved to `~/.agent-secrets/discovery-t3-mcp` (mode 600) and lasts 30 days. The token is never
+sign-in goes through `fleet_login_origin`, this Mac's T3 Connect address, when it is set, because only
+there T3 shows the approval page with its own sign-in (t3code apps/server/src/auth/mcpOAuthHttp.ts,
+hostedApprovalUrl). On the local address the page approves only from a browser already signed in to T3,
+and otherwise asks for a sign-in code that the settings no longer make. T3 does not tie the token to the
+address it came through, so later calls still go to the local server. The token is saved to `~/.agent-secrets/discovery-t3-mcp` (mode 600) and lasts 30 days. The token is never
 printed. T3 itself enforces the level: a send to a thread above the token's mode is refused
 (t3code apps/server/src/mcp/threadAccess.ts, assertTargetWithinLimits).
 """
@@ -25,6 +29,7 @@ from pathlib import Path
 TOKEN_FILE = Path("~/.agent-secrets/discovery-t3-mcp")
 RUNTIME = Path("~/.t3/userdata/server-runtime.json")
 PROTOCOL = "2025-06-18"
+USER_AGENT = "discovery-runner-fleet/1"
 
 
 class T3Error(RuntimeError):
@@ -41,6 +46,15 @@ class T3Down(T3Unreachable):
 
 class SessionExpired(T3Error):
     """T3 no longer knows this MCP session (it restarted). Nothing in the request ran."""
+
+
+class SignInExpired(T3Error):
+    """T3 refused the token: the 30-day sign-in lapsed or was revoked. Sam signs in again."""
+
+
+def _request(url, data=None, headers=None, method=None) -> urllib.request.Request:
+    return urllib.request.Request(url, data=data, headers={"user-agent": USER_AGENT, **(headers or {})},
+                                  method=method)
 
 
 # A token from an approval above Auto carries these too (t3code packages/contracts/src/auth.ts
@@ -78,7 +92,7 @@ class Client:
                    "authorization": f"Bearer {self._token}", "mcp-protocol-version": PROTOCOL}
         if self.session:
             headers["mcp-session-id"] = self.session
-        req = urllib.request.Request(self.endpoint, data=json.dumps(body).encode(), headers=headers, method="POST")
+        req = _request(self.endpoint, data=json.dumps(body).encode(), headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:
                 self.session = r.headers.get("mcp-session-id") or self.session
@@ -87,6 +101,9 @@ class Client:
         except urllib.error.HTTPError as e:
             if e.code == 404 and self.session:
                 raise SessionExpired("T3 no longer knows this MCP session") from None
+            if e.code == 401:
+                raise SignInExpired("T3 refused the runner's sign-in (HTTP 401); it lasts 30 days. Run "
+                                    "`discovery-runner fleet login`") from None
             raise T3Error(f"T3 answered HTTP {e.code}: {e.read()[:300]!r}") from None
         except urllib.error.URLError as e:
             if isinstance(e.reason, ConnectionRefusedError):
@@ -157,7 +174,8 @@ def login(t3_origin: str | None = None, token_file=TOKEN_FILE, open_browser=True
     """Sign the runner in to T3 once. Sam approves on T3's page and picks Auto. Returns the token file."""
     import webbrowser
     base = t3_origin or origin()
-    meta = json.loads(urllib.request.urlopen(f"{base}/.well-known/oauth-authorization-server", timeout=30).read())
+    meta = json.loads(urllib.request.urlopen(_request(f"{base}/.well-known/oauth-authorization-server"),
+                                             timeout=30).read())
     got = {}
     done = threading.Event()
 
@@ -178,7 +196,7 @@ def login(t3_origin: str | None = None, token_file=TOKEN_FILE, open_browser=True
     redirect = f"http://127.0.0.1:{srv.server_port}/callback"
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
-        reg = json.loads(urllib.request.urlopen(urllib.request.Request(
+        reg = json.loads(urllib.request.urlopen(_request(
             meta["registration_endpoint"], method="POST", headers={"content-type": "application/json"},
             data=json.dumps({"client_name": "discovery-runner fleet", "redirect_uris": [redirect],
                              "grant_types": ["authorization_code"], "response_types": ["code"],
@@ -196,7 +214,7 @@ def login(t3_origin: str | None = None, token_file=TOKEN_FILE, open_browser=True
             raise T3Error("no approval within the time limit")
         if got.get("state") != state or "code" not in got:
             raise T3Error(f"sign-in did not complete: {got.get('error') or 'state mismatch'}")
-        tok = json.loads(urllib.request.urlopen(urllib.request.Request(
+        tok = json.loads(urllib.request.urlopen(_request(
             meta["token_endpoint"], method="POST", headers={"content-type": "application/x-www-form-urlencoded"},
             data=urllib.parse.urlencode({"grant_type": "authorization_code", "code": got["code"],
                                          "redirect_uri": redirect, "client_id": reg["client_id"],

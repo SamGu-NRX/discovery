@@ -147,6 +147,19 @@ def launcher_mark():
     return MARK
 
 
+def operator_thread_problem(con, thread_id) -> str | None:
+    """Why T3 will refuse the operator's posts to its own thread, named before the first post is refused."""
+    info = watch.thread_info(con, thread_id)
+    if info is None:
+        return f"{thread_id} is not a thread in T3"
+    if info.get("archived_at") or info.get("deleted_at"):
+        return f"{thread_id} is archived or deleted; pin a live Operator thread"
+    if info.get("runtime_mode") not in envelope.MODES_AT_OR_BELOW_AUTO:
+        return (f"{thread_id} runs at {info.get('runtime_mode')}; T3 refuses the operator's Auto sign-in there. "
+                "Set that thread to Auto or lower")
+    return None
+
+
 def cycle(cfg, con, watcher, launcher, outbox):
     cards = watcher.cycle(commit=False)
     if watcher.errors:
@@ -211,6 +224,8 @@ def loop(cfg):
                 next_schema_check, built_for = time.time() + 3600, wanted
                 if launcher is None:
                     log("fleet_operator_thread is not set; cards are kept in logs/fleet-cards.jsonl only")
+                elif problem := operator_thread_problem(con, cfg["fleet_operator_thread"]):
+                    log(f"OPERATOR THREAD: {problem}")
             if launcher is not None:
                 launcher.mode = cfg["fleet_mode"]  # a mode change applies at the next cycle, not the next hour
             summary = cycle(cfg, con, watcher, launcher, Outbox())
@@ -250,12 +265,14 @@ def main(argv):
     ob.add_argument("--ask", required=True, help="Sam's ask, quoted")
     dr = sub.add_parser("draft", help="queue a drafted launch envelope (JSON) for Sam's go")
     dr.add_argument("envelope")
-    sub.add_parser("login", help="sign the runner in to T3 at Auto (Sam approves in T3's page)")
+    lg = sub.add_parser("login", help="sign the runner in to T3 at Auto (Sam approves in T3's page)")
+    lg.add_argument("--origin", help="sign in through this address instead of fleet_login_origin, "
+                    "e.g. this Mac's T3 Connect address (https://prod-<id>.t3coderelay.com)")
     a = ap.parse_args(argv)
     cfg = config.load()
     if a.cmd == "login":
         from .launcher import login
-        return print(f"saved the T3 sign-in to {login()}")
+        return print(f"saved the T3 sign-in to {login(a.origin or cfg['fleet_login_origin'])}")
     if a.cmd == "loop":
         return loop(cfg)
     if a.cmd == "charter":

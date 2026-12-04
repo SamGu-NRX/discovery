@@ -68,6 +68,7 @@ DEFAULTS = {
     # else; "full" also launches approved drafts and resumes threads the operator launched.
     "fleet_mode": "cards",
     "fleet_operator_thread": None,
+    "fleet_login_origin": None,
     "fleet_interval_s": 120,
     # Starting value from the design (final-design.md 3.2), not measured: stalled against slow is unknown.
     "fleet_stall_min": 30,

@@ -149,10 +149,10 @@ A drafted brief quotes Sam below a divider. Each excerpt's pieces, split at `[..
 | `fleet charter [--hook claude] [--publish FILE]` | Prints the session-start block, as Claude Code SessionStart hook JSON, or writes it between markers in a CLAUDE.md or AGENTS.md (the route that was checked for Codex) |
 | `fleet observe <run_id> --ask "<Sam's words>"` | Writes an observed receipt |
 | `fleet draft <envelope.json>` | Checks a drafted launch and queues it for Sam's `go` |
-| `fleet login` | Signs the runner in to T3. Sam approves at Auto on T3's page. A token with scopes above Auto is refused and never saved; a good one goes to `~/.agent-secrets/discovery-t3-mcp` (mode 600) |
+| `fleet login [--origin URL]` | Signs the runner in to T3. Sam approves at Auto on T3's page. It signs in through `fleet_login_origin` (or `--origin`), this Mac's T3 Connect address such as `https://prod-<id>.t3coderelay.com`, because there T3 shows the approval page with its own sign-in; on the local address the page asks for a sign-in code the settings no longer make. A token with scopes above Auto is refused and never saved; a good one goes to `~/.agent-secrets/discovery-t3-mcp` (mode 600). It lasts 30 days and isn't renewed: after that, posts fail with "T3 refused the runner's sign-in" and the command to run |
 | `fleet loop` | The launchd job |
 
-Install, after `fleet login` and setting `fleet_operator_thread` in the config:
+Install, after `fleet login` and setting `fleet_operator_thread` in the config. The Operator thread must run at Auto or lower, because T3 refuses the operator's Auto sign-in in a Full access thread; the loop logs `OPERATOR THREAD:` when it doesn't:
 
 ```sh
 cp runner/launchd/com.samgu.discovery-fleet.plist ~/Library/LaunchAgents/

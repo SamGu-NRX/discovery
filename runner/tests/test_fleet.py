@@ -824,6 +824,95 @@ class Charter(Fleet):
                          (1, True, False, True))
 
 
+class SignIn(Fleet):
+    def test_login_through_t3_connect_relay_saves_an_auto_token(self):
+        # Regression (2026-12-04): T3 Connect's relay answered 403 to Python's default User-Agent, so
+        # `fleet login` against this Mac's T3 Connect address died before the approval page opened.
+        import http.server
+        import threading
+        import urllib.parse
+        import urllib.request
+        import webbrowser
+        from unittest import mock
+        from discovery_runner.fleet import t3client
+
+        class Relay(http.server.BaseHTTPRequestHandler):
+            def _json(self, body):
+                if self.headers.get("user-agent", "").startswith("Python-urllib"):
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                raw = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                base = f"http://127.0.0.1:{self.server.server_port}"
+                self._json({"issuer": base, "authorization_endpoint": f"{base}/authorize",
+                            "registration_endpoint": f"{base}/register", "token_endpoint": f"{base}/token"})
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["content-length"]))
+                if self.path == "/register":
+                    return self._json({"client_id": "c1"})
+                self._json({"access_token": "tok-auto", "scope": "orchestration:read orchestration:operate"})
+
+            def log_message(self, *a):
+                pass
+
+        relay = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Relay)
+        threading.Thread(target=relay.serve_forever, daemon=True).start()
+        self.addCleanup(relay.server_close)
+        self.addCleanup(relay.shutdown)
+
+        def sam_approves(url):
+            q = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(url).query))
+            urllib.request.urlopen(f"{q['redirect_uri']}?code=abc&state={q['state']}", timeout=10).read()
+
+        token_file = Path(self.tmp.name) / "token"
+        with mock.patch.object(webbrowser, "open", sam_approves):
+            saved = t3client.login(f"http://127.0.0.1:{relay.server_port}", token_file=token_file, timeout=10)
+        self.assertEqual((saved, token_file.read_text()), (token_file, "tok-auto"))
+
+    def test_expired_sign_in_names_the_command_that_fixes_it(self):
+        # Regression risk: the token lasts 30 days and is never renewed; a bare "HTTP 401" left the job
+        # failing every cycle with nothing saying Sam must sign in again.
+        import http.server
+        import threading
+        from discovery_runner.fleet.t3client import SignInExpired
+
+        class Expired(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["content-length"]))
+                self.send_response(401)
+                self.send_header("content-length", "0")
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Expired)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        with self.assertRaisesRegex(SignInExpired, "fleet login"):
+            Client(f"http://127.0.0.1:{srv.server_port}/mcp", "old").call("t3_thread_send", {})
+
+    def test_operator_thread_above_auto_is_named_before_any_post(self):
+        # Regression risk: Sam's threads default to Full access, and T3 refuses every Auto post there; the
+        # loop only showed it as post_refused after the first card.
+        from discovery_runner.fleet import cli
+        self.db.thread("op-full", mode="full-access")
+        self.db.thread("op-auto", mode="auto")
+        self.db.commit()
+        self.assertIn("Set that thread to Auto", cli.operator_thread_problem(self.con, "op-full"))
+        self.assertIsNone(cli.operator_thread_problem(self.con, "op-auto"))
+        self.assertIn("not a thread", cli.operator_thread_problem(self.con, "missing"))
+
+
 class Boundaries(unittest.TestCase):
     def test_only_the_launcher_imports_the_t3_write_client(self):
         # Regression: a watcher or find path that could post to T3 directly, skipping the envelope and limits.
