@@ -142,6 +142,7 @@ class FakeT3:
         self.replays = {}
         self.drop_next = False
         self.reject_next = False
+        self.accepted_token = None  # when set, any other bearer token gets 401, as an expired sign-in does
         self.rejected = set()
         self.namespace = f"client:{uuid.uuid4()}"
         fake = self
@@ -149,6 +150,11 @@ class FakeT3:
         class H(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                if fake.accepted_token and self.headers.get("authorization") != f"Bearer {fake.accepted_token}":
+                    self.send_response(401)
+                    self.send_header("content-length", "0")
+                    self.end_headers()
+                    return
                 if body.get("method") == "notifications/initialized":
                     self.send_response(202)
                     self.end_headers()

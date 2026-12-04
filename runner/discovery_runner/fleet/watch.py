@@ -66,7 +66,7 @@ def parse(s: str) -> dt.datetime:
 
 def thread_info(con, thread_id) -> dict | None:
     r = con.execute(
-        f"SELECT thread_id, title, runtime_mode, project_id, created_at, updated_at, archived_at,"
+        f"SELECT thread_id, title, runtime_mode, project_id, created_at, updated_at, archived_at, deleted_at,"
         f" json_extract(payload_json, '$.lineage.parentThreadId') AS parent_id,"
         f" json_extract(payload_json, '$.worktreePath') AS worktree FROM {probe.THREADS} WHERE thread_id = ?",
         (thread_id,)).fetchone()

@@ -23,7 +23,7 @@ from pathlib import Path
 
 from .. import config
 from . import envelope, probe, receipts, watch
-from .t3client import Client, T3Down, T3Error, T3Unreachable, login  # noqa: F401 (login: the CLI's sign-in)
+from .t3client import Client, SignInExpired, T3Down, T3Error, T3Unreachable, login  # noqa: F401 (login: the CLI's sign-in)
 
 LIMITS_FILE = Path("~/.agent-config/operator/limits.json")
 # Starting values from the design (final-design.md 3.3), not measured.
@@ -123,6 +123,9 @@ class Launcher:
         except T3Down:
             self._client = None  # T3 may come back on another port; read its address again next time
             raise  # the call never reached T3; the entry stays pending
+        except SignInExpired:
+            self._client = None  # read the token again next time, so a new `fleet login` takes effect at once
+            raise  # T3 ran nothing; the entry stays pending
         except T3Unreachable as e:
             self._client = None
             self._record(key, {**base, "state": "uncertain", "at": config.now_iso(), "error": str(e)[:300]})

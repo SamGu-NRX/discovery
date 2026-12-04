@@ -877,29 +877,26 @@ class SignIn(Fleet):
             saved = t3client.login(f"http://127.0.0.1:{relay.server_port}", token_file=token_file, timeout=10)
         self.assertEqual((saved, token_file.read_text()), (token_file, "tok-auto"))
 
-    def test_expired_sign_in_names_the_command_that_fixes_it(self):
-        # Regression risk: the token lasts 30 days and is never renewed; a bare "HTTP 401" left the job
-        # failing every cycle with nothing saying Sam must sign in again.
-        import http.server
-        import threading
+    def test_expired_sign_in_names_the_fix_and_a_new_login_works_without_a_restart(self):
+        # Regression risk: the token lasts 30 days and is never renewed. A bare "HTTP 401" said nothing about
+        # signing in again, and the launcher kept its cached client, so a fresh `fleet login` did nothing
+        # until the hourly rebuild (Sol, review round 1).
         from discovery_runner.fleet.t3client import SignInExpired
-
-        class Expired(http.server.BaseHTTPRequestHandler):
-            def do_POST(self):
-                self.rfile.read(int(self.headers["content-length"]))
-                self.send_response(401)
-                self.send_header("content-length", "0")
-                self.end_headers()
-
-            def log_message(self, *a):
-                pass
-
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Expired)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        self.addCleanup(srv.server_close)
-        self.addCleanup(srv.shutdown)
+        self.db.thread("op", title="Operator", mode="auto")
+        self.db.commit()
+        t3 = FakeT3(self.db)
+        self.addCleanup(t3.close)
+        token = Path(self.tmp.name) / "token"
+        token.write_text("expired")
+        t3.accepted_token = "fresh"
+        lch = Launcher(self.con, client_factory=lambda: Client(t3.url, token.read_text()), log=lambda m: None)
+        card = {"key": "run:x:failed", "kind": "failed", "cause": "error", "detail": None, "thread_id": "x",
+                "title": "X", "ordinal": 1, "mode": "full-access", "lead": None}
         with self.assertRaisesRegex(SignInExpired, "fleet login"):
-            Client(f"http://127.0.0.1:{srv.server_port}/mcp", "old").call("t3_thread_send", {})
+            lch.post_cards("op", [card])
+        token.write_text("fresh")
+        self.assertEqual(lch.post_cards("op", [card])["state"], "accepted")
+        self.assertEqual(t3.messages_in("op"), 1)
 
     def test_operator_thread_above_auto_is_named_before_any_post(self):
         # Regression risk: Sam's threads default to Full access, and T3 refuses every Auto post there; the
@@ -907,9 +904,13 @@ class SignIn(Fleet):
         from discovery_runner.fleet import cli
         self.db.thread("op-full", mode="full-access")
         self.db.thread("op-auto", mode="auto")
+        self.db.thread("op-gone", mode="auto")
+        self.db.con.execute("UPDATE orchestration_v2_projection_threads SET deleted_at = ? WHERE thread_id = ?",
+                            ("2026-11-19T00:00:00.000Z", "op-gone"))
         self.db.commit()
         self.assertIn("Set that thread to Auto", cli.operator_thread_problem(self.con, "op-full"))
         self.assertIsNone(cli.operator_thread_problem(self.con, "op-auto"))
+        self.assertIn("deleted", cli.operator_thread_problem(self.con, "op-gone"))
         self.assertIn("not a thread", cli.operator_thread_problem(self.con, "missing"))
 
 
