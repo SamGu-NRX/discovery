@@ -153,7 +153,7 @@ export async function completeCandidate(env: Env, id: string, b: Record<string, 
   if (row) return present(row);
   const exists = await env.DB.prepare("SELECT state, owner FROM candidates WHERE id = ?").bind(id).first<{ state: string; owner: string | null }>();
   if (!exists) throw new HttpError(404, `candidate ${id} not found`);
-  throw new HttpError(409, `candidate ${id} is not leased to ${owner} under that lease_token (state ${exists.state}${exists.owner ? `, owner ${exists.owner}` : ""})`);
+  throw new HttpError(409, `candidate ${id} requires an unexpired lease with the current owner and lease_token (state ${exists.state}${exists.owner ? `, owner ${exists.owner}` : ""})`);
 }
 
 export async function listCandidates(env: Env, url: URL) {

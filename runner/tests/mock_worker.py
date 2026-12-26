@@ -144,7 +144,7 @@ def make_handler(state):
                 for c in sorted(s.candidates.values(), key=lambda c: c["created_at"]):
                     if len(out) >= b["limit"]:
                         break
-                    expired = c["state"] == "claimed" and c["lease_until"] < ms(now())
+                    expired = c["state"] == "claimed" and c["lease_until"] <= ms(now())
                     if c["state"] == "new" or expired:
                         c.update(state="claimed", owner=b["owner"], attempts=c["attempts"] + 1,
                                  lease_until=ms(now() + dt.timedelta(seconds=b["ttl_s"])),
@@ -161,6 +161,8 @@ def make_handler(state):
                     return self.reply(409, {"error": "stale owner"})
                 if c.get("lease_token") and b.get("lease_token") != c["lease_token"]:
                     return self.reply(409, {"error": "stale lease token"})
+                if c["lease_until"] <= ms(now()):
+                    return self.reply(409, {"error": "expired lease"})
                 c.update(state=b["state"], note=b.get("note"), updated_at=ms(now()), lease_until=None,
                          owner=None if b["state"] == "new" else c["owner"])
                 return self.reply(200, {"ok": True})
