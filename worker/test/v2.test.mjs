@@ -377,24 +377,41 @@ test("candidates: an expired lease is reclaimed, a stale owner gets 409, and a c
   assert.deepEqual(await claim("runner-f", 60, "lease:2"), [], "a completed candidate is never handed out again");
 });
 
-test("lease tokens: completing needs the current claim's token, so a reclaim under the same owner name strands the old one", async () => {
+test("lease tokens: completion stops and same-owner reclaim starts at the exact deadline", async (t) => {
+  const s = await startStack({ port: 8843, fixturePort: 8844, inspectorPort: 9343, entrypoint: "fixtures/fixed-clock.ts" });
+  t.after(() => s.stop());
+  const runner = (method, path, body) => s.call(method, path, body, { token: "runner" });
   await runner("POST", "/candidates", { kind: "watcher_event", ref: "token:1", title: "token one" });
-  const claim = async (owner, ttl_s) => (await runner("POST", "/candidates/claim", { owner, ttl_s, limit: 10 })).candidates.find((c) => c.ref === "token:1");
+  const claim = async () => (await runner("POST", "/candidates/claim", { owner: "runner-same", ttl_s: 60 })).candidates[0];
   const complete = (id, body) => s.call("POST", `/candidates/${id}/complete`, { state: "done", ...body }, { raw: true, token: "runner" });
 
-  const first = await claim("runner-same", 0.5);
+  const first = await claim();
   assert.match(first.lease_token, /^[0-9a-f]{32}$/);
   assert.equal((await complete(first.id, { owner: "runner-same" })).status, 400, "lease_token is required");
   assert.equal((await complete(first.id, { owner: "runner-same", lease_token: "0".repeat(32) })).status, 409);
   assert.ok(!("lease_token" in (await runner("GET", "/candidates?state=claimed")).candidates.find((c) => c.ref === "token:1")), "only the claimant sees its token");
 
-  // A second process with the same owner name reclaims after expiry.
-  await new Promise((r) => setTimeout(r, 700));
-  const second = await claim("runner-same", 60);
+  await s.d1(`UPDATE candidates SET lease_until = updated_at WHERE id = '${first.id}'`);
+  for (const state of ["done", "new"]) {
+    const late = await complete(first.id, { owner: first.owner, lease_token: first.lease_token, state, note: "late" });
+    assert.equal(late.status, 409, state);
+  }
+  const second = await claim();
+  assert.ok(second, "the candidate is reclaimable at the deadline");
   assert.equal(second.id, first.id);
+  assert.equal(second.updated_at, first.updated_at);
+  assert.equal(second.note, first.note);
+  assert.equal(second.expired_leases, 1);
   assert.notEqual(second.lease_token, first.lease_token);
   assert.equal((await complete(first.id, { owner: "runner-same", lease_token: first.lease_token })).status, 409, "the reclaimed lease's token must no longer complete");
   assert.equal((await complete(second.id, { owner: "runner-same", lease_token: second.lease_token })).status, 200);
+
+  await runner("POST", "/candidates", { kind: "watcher_event", ref: "token:cap", title: "expiry cap" });
+  const last = await claim();
+  await s.d1(`UPDATE candidates SET lease_until = updated_at, expired_leases = 2 WHERE id = '${last.id}'`);
+  assert.equal(await claim(), undefined, "a third expiry fails the candidate at the deadline");
+  const failed = (await runner("GET", "/candidates?state=failed")).candidates;
+  assert.deepEqual(failed.map((c) => c.id), [last.id]);
 });
 
 test("completing with state new defers: the lease is released, attempts and the note are kept, and never-tried candidates are claimed first", async () => {

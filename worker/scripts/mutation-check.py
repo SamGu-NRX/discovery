@@ -25,7 +25,8 @@ muts = [
  ("M20 thread replies in D1 order", "src/x.ts", "replies: inOrder(replyIds)", "replies: rows.filter((r) => replyIds.includes(r.id)).map(presentPost)"),
  ("M21 detail queue ignores captured threads", "src/x.ts", 'AND NOT EXISTS (SELECT 1 FROM x_threads t WHERE ${capturedFor("c.ref", "p.conversation_id")})', ""),
  ("M22 status pause ignored", "src/x.ts", "if (pausedAt) return { post_ids: []", "if (false) return { post_ids: []"),
- ("M23 candidate claim ignores lease expiry", "src/candidates.ts", "OR (state = 'claimed' AND lease_until < ?3)", "OR state = 'claimed'"),
+ ("M23 candidate claim ignores lease expiry", "src/candidates.ts", "OR (state = 'claimed' AND lease_until <= ?3)", "OR state = 'claimed'"),
+ ("M141 expired candidate can complete", "src/candidates.ts", " AND lease_until > ?5", ""),
  # M24 (complete ignores owner) was retired in 10b06ac: lease_token now carries that guarantee (M44).
  ("M25 no expired-lease cap on candidates", "src/candidates.ts", "AND expired_leases + 1 >= ?2`", "AND expired_leases + 1 >= ?2 AND 0`"),
  ("M26 route scopes not checked", "src/index.ts", "    if (!allowed) throw", "    if (false) throw"),

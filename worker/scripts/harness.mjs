@@ -87,7 +87,7 @@ export function devVars() {
 // gemini: false starts it with an empty GEMINI_API_KEY, so the Gemini
 // adapter is unavailable. GEMINI_BASE_URL and GEMINI_API_ORIGIN always point
 // at the fixture, so no run can reach Google even if .dev.vars holds a real key.
-export async function startStack({ port, fixturePort, inspectorPort, logFile, persistTo, webhook = true, gemini = true, vars: extraVars = {} }) {
+export async function startStack({ port, fixturePort, inspectorPort, entrypoint, logFile, persistTo, webhook = true, gemini = true, vars: extraVars = {} }) {
   const vars = devVars();
   // Knowledge pins this key (empty with gemini: false); s.vars reports what
   // the Worker really got, which the voice test compares with.
@@ -109,7 +109,7 @@ export async function startStack({ port, fixturePort, inspectorPort, logFile, pe
 
   const proc = spawn(
     process.execPath,
-    [WRANGLER_JS, "dev", "--port", String(port), "--ip", "127.0.0.1", "--inspector-port", String(inspectorPort), "--persist-to", stateDir, "--test-scheduled", "--show-interactive-dev-session=false",
+    [WRANGLER_JS, "dev", ...(entrypoint ? [entrypoint] : []), "--port", String(port), "--ip", "127.0.0.1", "--inspector-port", String(inspectorPort), "--persist-to", stateDir, "--test-scheduled", "--show-interactive-dev-session=false",
       ...(webhook === false ? [] : ["--var", `T3_APPROVALS_WEBHOOK_URL:http://127.0.0.1:${fixturePort}/t3-webhook`]),
       // Mailbox wakes for t3 and grok land on the fixture's /hook/<name>.
       "--var", `MAIL_T3_WAKE_URL:http://127.0.0.1:${fixturePort}/hook/t3`,

@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -319,15 +320,18 @@ class Leases(Home):
         run = r.work()[0]
         self.assertIn("lease_lost", run["complete"])
 
-    def test_old_process_cannot_complete_a_reclaimed_lease(self):
-        # fails if a runner whose lease expired and was reclaimed can still complete the candidate, even when
-        # it shares the new holder's owner id (hostname+PID reuse across restarts, contract 10b06ac)
+    def test_expiry_blocks_deferral_at_the_deadline_and_completion_after_reclaim(self):
         s = self.mock.state
         c = s.add_candidate("watcher_event", "w:1", "t", "https://example.com/job")
         old = self.runner({})
         (claimed,) = old.worker.claim(old.owner, 1, 1)
-        s.candidates[c["id"]]["lease_until"] = ms(now() - dt.timedelta(seconds=5))
-        (reclaimed,) = old.worker.claim(old.owner, 600, 1)
+        deadline = now()
+        s.candidates[c["id"]]["lease_until"] = ms(deadline)
+        with patch("mock_worker.now", return_value=deadline):
+            old.complete(claimed, "new", "late deferral", expired := {})
+            self.assertIn("lease_lost", expired["complete"])
+            self.assertEqual(s.candidates[c["id"]]["state"], "claimed")
+            (reclaimed,) = old.worker.claim(old.owner, 600, 1)
         old.complete(claimed, "skipped", "late", run := {})
         self.assertIn("lease_lost", run["complete"])
         self.assertEqual(s.candidates[c["id"]]["state"], "claimed")
