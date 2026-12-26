@@ -116,7 +116,7 @@ export async function claimCandidates(env: Env, b: Record<string, unknown>) {
       .prepare(
         `UPDATE candidates SET state = 'failed', owner = NULL, lease_until = NULL, lease_token = NULL, updated_at = ?1,
            expired_leases = expired_leases + 1, note = 'lease expired ' || (expired_leases + 1) || ' times'
-         WHERE state = 'claimed' AND lease_until < ?1 AND expired_leases + 1 >= ?2`,
+         WHERE state = 'claimed' AND lease_until <= ?1 AND expired_leases + 1 >= ?2`,
       )
       .bind(now, MAX_EXPIRED_LEASES),
     db
@@ -125,7 +125,7 @@ export async function claimCandidates(env: Env, b: Record<string, unknown>) {
            lease_token = lower(hex(randomblob(16))), expired_leases = expired_leases + (state = 'claimed')
          WHERE id IN (
            SELECT id FROM candidates
-           WHERE state = 'new' OR (state = 'claimed' AND lease_until < ?3)
+           WHERE state = 'new' OR (state = 'claimed' AND lease_until <= ?3)
            ORDER BY attempts, score IS NOT NULL, score DESC, created_at, id
            LIMIT ?4)
          RETURNING *`,
@@ -145,7 +145,7 @@ export async function completeCandidate(env: Env, id: string, b: Record<string, 
   const row = await env.DB.prepare(
     `UPDATE candidates SET state = ?3, note = coalesce(?4, note), owner = CASE WHEN ?3 = 'new' THEN NULL ELSE ?2 END,
        lease_until = NULL, lease_token = NULL, updated_at = ?5
-     WHERE id = ?1 AND owner = ?2 AND lease_token = ?6 AND state = 'claimed'
+     WHERE id = ?1 AND owner = ?2 AND lease_token = ?6 AND state = 'claimed' AND lease_until > ?5
      RETURNING *`,
   )
     .bind(id, owner, state, note, Date.now(), leaseToken)
