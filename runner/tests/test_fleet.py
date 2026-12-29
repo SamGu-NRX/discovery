@@ -7,17 +7,19 @@ import ast
 import datetime as dt
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from discovery_runner import config  # noqa: E402
-from discovery_runner.fleet import charter, envelope, find, probe, receipts, watch  # noqa: E402
+from discovery_runner.fleet import charter, cli, envelope, find, probe, receipts, watch  # noqa: E402
 from discovery_runner.fleet.launcher import Launcher  # noqa: E402
 from discovery_runner.fleet.t3client import Client, T3Error, T3Unreachable, check_scopes  # noqa: E402
 from t3_fixture import FakeT3, T3DB  # noqa: E402
@@ -54,6 +56,72 @@ class Fleet(unittest.TestCase):
 
 
 class Watcher(Fleet):
+    def test_next_poll_skips_history_but_finds_old_runs_that_finish_in_place(self):
+        self.db.thread("a")
+        self.db.con.executemany(
+            f"INSERT INTO {probe.RUNS} (run_id, thread_id, ordinal, status, requested_at, completed_at, payload_json)"
+            " VALUES (?, 'a', ?, 'completed', ?, ?, '{}')",
+            [(f"history-{i}", i, at(500), at(490)) for i in range(10000)])
+        pending = self.db.run("a", 10001, "queued", at(90), started=None)
+        self.db.run("a", 10002, "completed", at(2), at(1))
+        w = self.watcher(since_min=10)
+        self.assertEqual(w.cycle(NOW), [])
+        self.db.con.execute(f"UPDATE {probe.RUNS} SET status='failed', completed_at=? WHERE run_id=?",
+                            (at(0), pending))
+        new = self.db.run("a", 10003, "failed", at(1), at(0))
+        resumed = watch.Watcher(self.con, state=watch.MemoryState(json.loads(json.dumps(w.state))))
+        self.con.set_progress_handler(lambda: 1, 10000)
+        try:
+            self.assertCountEqual([c["run_id"] for c in resumed.cycle(NOW)], [pending, new])
+        finally:
+            self.con.set_progress_handler(None, 0)
+
+    def test_rebuilt_run_table_invalidates_saved_position(self):
+        self.db.thread("a")
+        self.db.run("a", 1, "completed", at(30), at(29))
+        w = self.watcher()
+        w.cycle(NOW)
+        self.db.con.execute(f"DELETE FROM {probe.RUNS}")
+        replacement = self.db.run("a", 2, "failed", at(2), at(1))
+        self.assertEqual([c["run_id"] for c in w.cycle(NOW)], [replacement])
+
+    def test_missing_thread_retries_past_the_overlap_and_drops_deleted_runs(self):
+        delayed = self.db.run("late", 1, "failed", at(9), at(8))
+        gone = self.db.run("gone", 1, "failed", at(9), at(8))
+        self.db.thread("ready")
+        ready = self.db.run("ready", 1, "failed", at(1), at(0))
+        w = self.watcher(since_min=10)
+        self.assertEqual([c["run_id"] for c in w.cycle(NOW)], [ready])
+        self.db.con.execute(f"DELETE FROM {probe.RUNS} WHERE run_id = ?", (gone,))
+        self.db.thread("late")
+        self.assertEqual([c["run_id"] for c in w.cycle(NOW + dt.timedelta(minutes=5))], [delayed])
+        self.assertEqual(w.cycle(NOW + dt.timedelta(minutes=7)), [])
+        self.assertNotIn(gone, w.state["recheck"])
+
+    def test_incomplete_timestamp_does_not_block_other_runs(self):
+        self.db.thread("a")
+        incomplete = self.db.run("a", 1, "failed", None, at(8))
+        ready = self.db.run("a", 2, "failed", at(1), at(0))
+        w = self.watcher(since_min=10)
+        self.assertEqual([c["run_id"] for c in w.cycle(NOW)], [ready])
+        self.db.con.execute(f"UPDATE {probe.RUNS} SET requested_at = ? WHERE run_id = ?", (at(9), incomplete))
+        self.db.commit()
+        self.assertEqual([c["run_id"] for c in w.cycle(NOW)], [incomplete])
+
+    def test_loop_closes_reader_before_sleep_even_on_error(self):
+        cfg = {**config.DEFAULTS, "t3_state_db": self.db.path}
+        for failure in (None, probe.SchemaChanged("changed"), RuntimeError("cycle")):
+            con = probe.connect(self.db.path)
+            with self.subTest(failure=failure), patch.object(config, "load", return_value=cfg), \
+                    patch.object(probe, "connect", return_value=con), \
+                    patch.object(probe, "check_schema", side_effect=failure if isinstance(failure, probe.SchemaChanged) else None), \
+                    patch.object(cli, "cycle", return_value={}, side_effect=failure if isinstance(failure, RuntimeError) else None), \
+                    patch.object(cli, "log"), patch.object(cli.time, "sleep", side_effect=StopIteration):
+                with self.assertRaises(StopIteration):
+                    cli.loop(cfg)
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    con.execute("SELECT 1")
+
     def test_failed_run_becomes_one_card_with_t3s_cause(self):
         # Regression: a failed run (cogportal's "your last run failed") went unnoticed until Sam typed "continue".
         self.db.thread("a", title="CogPortal")
