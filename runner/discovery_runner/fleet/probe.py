@@ -49,8 +49,12 @@ def connect(db) -> sqlite3.Connection:
     if not db.exists():
         raise FileNotFoundError(f"T3 database not found at {db}")
     con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
-    con.execute("PRAGMA query_only = 1")
-    con.row_factory = sqlite3.Row
+    try:
+        con.execute("PRAGMA query_only = 1")
+        con.row_factory = sqlite3.Row
+    except BaseException:
+        con.close()
+        raise
     return con
 
 

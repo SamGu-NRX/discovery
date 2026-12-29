@@ -1,9 +1,7 @@
 """The watcher: finds runs that ended abnormally and turns each into one card.
 
-Each cycle runs one scan query on T3's run table, watermarked on `requested_at` and `completed_at` and joined to
-the thread table for mode, parent and archived state, plus the few runs still open, then indexed lookups
-for each abnormal or open run. T3 has no index on those
-two columns, so the query scans the run table: 22,852 rows on 2026-11-19, 9 ms warm and about 0.3 s cold.
+Read new runs in short rowid ranges and revisit unfinished and recent runs by ID.
+T3 updates existing runs in place and has no global index on either timestamp.
 Only abnormal ends get a card, because T3 already tells Sam when a run finishes normally:
 
 - `failed`: T3 marked the run failed. The card carries T3's failure class and message.
@@ -53,7 +51,8 @@ SELECT r.run_id, r.thread_id, r.ordinal, r.status, r.requested_at, r.completed_a
        json_extract(t.payload_json, '$.lineage.rootThreadId') AS root_id
 FROM {probe.RUNS} r JOIN {probe.THREADS} t ON t.thread_id = r.thread_id
 """
-RUN_SCAN = RUN_SELECT + "WHERE r.requested_at > :wm OR r.completed_at > :wm OR r.status IN ('preparing', 'starting', 'running')"
+RUN_PAGE = f"""SELECT rowid, run_id, status, requested_at, completed_at FROM {probe.RUNS}
+               WHERE rowid > ? AND rowid <= ? ORDER BY rowid LIMIT 128"""
 
 
 def iso(t: dt.datetime) -> str:
@@ -292,6 +291,38 @@ class Watcher:
         kinds = ("stalled",) if run["status"] in OPEN else TERMINAL_KINDS
         return any(f"{run['run_id']}:{k}" in seen for k in kinds)
 
+    def _scan(self, nxt, cutoff):
+        cursor = nxt.get("run_cursor")
+        after = 0
+        if cursor:
+            # SQLite can renumber implicit rowids on VACUUM or a projection rebuild.
+            anchor = self.con.execute(f"SELECT run_id FROM {probe.RUNS} WHERE rowid = ?", (cursor[0],)).fetchone()
+            if anchor and anchor[0] == cursor[1]:
+                after = cursor[0]
+        end = self.con.execute(f"SELECT max(rowid) FROM {probe.RUNS}").fetchone()[0] or 0
+        ids = dict.fromkeys(nxt.get("follow_runs", []))
+        while after < end:
+            page = self.con.execute(RUN_PAGE, (after, end)).fetchall()
+            if not page:
+                break
+            for rowid, rid, status, requested, completed in page:
+                if not completed or status in OPEN or requested > cutoff or completed > cutoff:
+                    ids[rid] = None
+            after = page[-1][0]
+            nxt["run_cursor"] = [after, page[-1][1]]
+        rows, follow = [], []
+        for rid in ids:
+            run = run_facts(self.con, rid)
+            if run is None:
+                continue
+            recent = run["requested_at"] > cutoff or (run["completed_at"] or "") > cutoff
+            if not run["completed_at"] or recent or run["status"] in OPEN:
+                follow.append(rid)
+            if recent or run["status"] in OPEN:
+                rows.append(run)
+        nxt["follow_runs"] = follow
+        return rows
+
     def cycle(self, now: dt.datetime | None = None, commit=True) -> list[dict]:
         now = now or dt.datetime.now(dt.timezone.utc)
         nxt = json.loads(json.dumps({k: v for k, v in self.state.items()}))
@@ -301,7 +332,7 @@ class Watcher:
                 nxt["gaps"] = (nxt["gaps"] + [[last, iso(now)]])[-20:]
             nxt["awake_since"] = iso(now)
         wm = parse(nxt["watermark"])
-        rows = [dict(r) for r in self.con.execute(RUN_SCAN, {"wm": iso(wm - self.OVERLAP)})]
+        rows = self._scan(nxt, iso(wm - self.OVERLAP))
         scanned = {r["run_id"] for r in rows}
         rechecked = set()
         for rid in list(nxt["recheck"]):

@@ -8,7 +8,7 @@ import re
 import sys
 import time
 import traceback
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from .. import config
@@ -26,10 +26,11 @@ def heartbeat(status, **extra):
     config.path("logs", "fleet-heartbeat").write_text(json.dumps({"ts": config.now_iso(), "status": status, **extra}) + "\n")
 
 
+@contextmanager
 def _con(cfg):
-    con = probe.connect(cfg["t3_state_db"])
-    probe.check_schema(con)
-    return con
+    with closing(probe.connect(cfg["t3_state_db"])) as con:
+        probe.check_schema(con)
+        yield con
 
 
 class Outbox:
@@ -193,7 +194,7 @@ def cycle(cfg, con, watcher, launcher, outbox):
 
 def loop(cfg):
     from .launcher import Launcher  # only the loop needs the write path
-    con, next_schema_check, built_for = None, 0.0, None
+    missing_operator_logged = False
     while True:
         if config.stopped():
             heartbeat("stopped", stop_file=str(config.path("STOP")))
@@ -201,24 +202,19 @@ def loop(cfg):
             continue
         try:
             cfg = config.load()
-            wanted = (cfg["fleet_operator_thread"], cfg["fleet_stall_min"])
-            if con is None or time.time() >= next_schema_check or wanted != built_for:
-                new_con = _con(cfg)
-                new_launcher = Launcher(new_con, mode=cfg["fleet_mode"], log=log) if cfg["fleet_operator_thread"] else None
-                new_watcher = watch.Watcher(new_con, stall_min=cfg["fleet_stall_min"],
-                                            exclude_threads={cfg["fleet_operator_thread"]} - {None})
-                con, watcher, launcher = new_con, new_watcher, new_launcher  # all three or none
-                next_schema_check, built_for = time.time() + 3600, wanted
-                if launcher is None:
+            operator = cfg["fleet_operator_thread"]
+            with _con(cfg) as con:
+                launcher = Launcher(con, mode=cfg["fleet_mode"], log=log) if operator else None
+                watcher = watch.Watcher(con, stall_min=cfg["fleet_stall_min"],
+                                        exclude_threads={operator} if operator else ())
+                if not operator and not missing_operator_logged:
                     log("fleet_operator_thread is not set; cards are kept in logs/fleet-cards.jsonl only")
-            if launcher is not None:
-                launcher.mode = cfg["fleet_mode"]  # a mode change applies at the next cycle, not the next hour
-            summary = cycle(cfg, con, watcher, launcher, Outbox())
+                missing_operator_logged = not operator
+                summary = cycle(cfg, con, watcher, launcher, Outbox())
             heartbeat("ok", **summary)
         except probe.SchemaChanged as e:
             log(f"WATCHER DISABLED: {e}")
             heartbeat("disabled", error=str(e)[:500])
-            con, next_schema_check = None, time.time() + 3600
             time.sleep(3600)
             continue
         except Exception as e:  # one bad cycle must not kill the job; launchd would restart-loop it
@@ -263,7 +259,11 @@ def main(argv):
         if a.publish:
             return print(f"wrote {charter.publish(block, a.publish)}")
         return print(charter.hook_output(block) if a.hook else block)
-    con = _con(cfg)
+    with _con(cfg) as con:
+        return _run_command(a, con)
+
+
+def _run_command(a, con):
     if a.cmd == "probe":
         print(json.dumps(probe.probe(con), indent=1, default=str))
     elif a.cmd == "cycle":

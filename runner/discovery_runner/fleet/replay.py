@@ -19,6 +19,7 @@ none of the Sam-stopped runs, and nothing in a healthy thread.
 import datetime as dt
 import json
 import re
+from contextlib import closing
 
 from . import probe, watch
 
@@ -112,4 +113,5 @@ def run(con, days=14) -> dict:
 
 
 if __name__ == "__main__":
-    print(json.dumps(run(probe.connect("~/.t3/userdata/statev2.sqlite")), indent=1))
+    with closing(probe.connect("~/.t3/userdata/statev2.sqlite")) as con:
+        print(json.dumps(run(con), indent=1))

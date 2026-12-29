@@ -92,7 +92,9 @@ launchctl print gui/$(id -u)/com.samgu.discovery-runner | grep -E 'state|pid'
 
 The fleet watcher finds T3 runs that ended abnormally and posts one card for each to a pinned Operator thread. It runs as a second launchd job, `fleet loop`, every 2 minutes, because the main loop sleeps 10 minutes and can block on preps. It obeys `STOP`. It makes no model calls of its own, but each card message starts one turn in the Operator thread.
 
-**Where it reads.** It reads only T3's database, `~/.t3/userdata/statev2.sqlite`, opened read-only (`mode=ro`, `query_only`). Each cycle runs one scan query on `orchestration_v2_projection_runs`, joined to the thread table for mode, parent and archived state, then a few indexed lookups (failure, stop evidence, activity, lead) for each run that ended abnormally or is still open. The query is watermarked on `requested_at` and `completed_at`, with 2 minutes of overlap, plus the runs still open. T3 has no index on those two columns, so the query scans the run table. On 2026-11-19 that was 22,852 rows: a cycle took 9 ms warm and about 0.3 s cold, and a full 14-day poll took 38 ms. At startup, `probe.py` checks every table and column the fleet queries. If T3's schema changes, the watcher stops and logs each missing column as `WATCHER DISABLED`; it rechecks hourly.
+**Where it reads.** Each cycle opens T3's database (`~/.t3/userdata/statev2.sqlite`) read-only, checks the schema and closes the connection before sleeping. A missing column or table disables the watcher until its next hourly schema check.
+
+The first cycle reads run metadata in pages of 128 rows so SQLite can release each read before the next page. Later cycles start after the last saved rowid and look up unfinished runs by ID because T3 updates them in place. The watcher also revisits the two-minute overlap around its timestamp watermark and any deferred cases. If the saved rowid no longer names the same run, it reads the pages again. The cursor is saved with the card state, after any outgoing cards have been queued.
 
 **What gets a card.**
 
